@@ -48,6 +48,8 @@ After all the index files have been created, a common dataset can be assembled b
 gribscan-build *.index -o dataset.json --prefix <path prefix to referenced grib files>
 ```
 
+To emit Zarr v3 metadata instead of v2 metadata, set `--zarr-format 3`:
+
 The `prefix` will be prepended to the paths within the `dataset.json` and should point to the location of the original GRIB files.
 
 ## reading indexed grib via zarr
@@ -61,7 +63,7 @@ ds = xr.open_zarr("reference::dataset.json", consolidated=False)
 ds
 ```
 
-Note that `gribscan` **must** be imported in order to register `gribscan.rawgrib` as a [`numcodecs`](https://numcodecs.readthedocs.io/en/stable/index.html) codec, which enables the use of GRIB messages as zarr-chunks. As opposed to `gribscan-index`, the codec only depends on `eccodes` and doesn't use `cfgrib` at all.
+Note that `gribscan` **must** be imported in order to register `gribscan.rawgrib` as a codec. For Zarr v2 this is a [`numcodecs`](https://numcodecs.readthedocs.io/en/stable/index.html) codec, and for Zarr v3 this is a `zarr.codecs` plugin. As opposed to `gribscan-index`, the codec only depends on `eccodes` and doesn't use `cfgrib` at all.
 
 `fsspec` supports [URL chaining](https://filesystem-spec.readthedocs.io/en/latest/features.html#url-chaining). The prefix `reference::` before the path signals to `fsspec`, that after loading the given path, an `ReferenceFileSystem` should be initialized with whatever is found in that path. In principle, it's well possible to use `ReferenceFileSystem` also across HTTP or wihin ZIP files or a combination thereof...
 

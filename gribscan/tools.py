@@ -89,7 +89,14 @@ def create_index(sources, outdir, force, nprocs):
     type=click.Choice(MAGICIANS.keys()),
     help="Magician to use for dataset assembly.",
 )
-def build_dataset(indices, glob_pattern, output, prefix, magician):
+@click.option(
+    "--zarr-format",
+    type=click.Choice(["2", "3"]),
+    default="2",
+    show_default=True,
+    help="Target Zarr metadata version for generated references.",
+)
+def build_dataset(indices, glob_pattern, output, prefix, magician, zarr_format):
     """Build dataset references from index files."""
     if not glob_pattern and not indices:
         raise click.UsageError("You must provide either a glob pattern or a file list.")
@@ -101,7 +108,10 @@ def build_dataset(indices, glob_pattern, output, prefix, magician):
 
     magician_instance = MAGICIANS[magician]()
     refs = gribscan.grib_magic(
-        indices, magician=magician_instance, global_prefix=prefix
+        indices,
+        magician=magician_instance,
+        global_prefix=prefix,
+        zarr_format=int(zarr_format),
     )
 
     Path(output).mkdir(parents=True, exist_ok=True)

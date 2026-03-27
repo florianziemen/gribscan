@@ -44,6 +44,9 @@ gribscan-build = "gribscan.tools:build_dataset"
 rawgrib = "gribscan.rawgribcodec:RawGribCodec"
 "gribscan.rawgrib" = "gribscan.rawgribcodec:RawGribCodec"
 
+[project.entry-points."zarr.codecs"]
+"gribscan.rawgrib" = "gribscan.rawgribcodec:RawGribBytesCodec"
+
 
 [tool.setuptools_scm]
 write_to = "gribscan/_version.py"

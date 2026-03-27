@@ -1,10 +1,10 @@
-import numpy as np
 import numcodecs
-
-from .gridutils import varinfo2coords
 
 
 class MagicianBase:
+    varkeys = ()
+    dimkeys = ()
+
     def variable_hook(self, key, info):
         ...
 

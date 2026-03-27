@@ -1,6 +1,7 @@
 import itertools
 import json
 import base64
+import math
 import pathlib
 import uuid
 from collections import defaultdict
@@ -16,6 +17,46 @@ from . import gridutils as gu
 import logging
 
 logger = logging.getLogger("gribscan")
+
+
+def _zarr_v3_data_type(dtype):
+    dt = np.dtype(dtype)
+    if dt.kind == "f" and dt.itemsize == 4:
+        return "float32"
+    if dt.kind == "f" and dt.itemsize == 8:
+        return "float64"
+    if dt.kind == "i":
+        return f"int{dt.itemsize * 8}"
+    if dt.kind == "u":
+        return f"uint{dt.itemsize * 8}"
+    if dt.kind == "b":
+        return "bool"
+    raise ValueError(f"unsupported dtype for zarr v3 metadata: {dt}")
+
+
+def _zarr_v3_fill_value(value):
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if value == float("inf"):
+            return "Infinity"
+        if value == float("-inf"):
+            return "-Infinity"
+    return value
+
+
+def _json_normalize(value):
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, dict):
+        return {k: _json_normalize(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_normalize(v) for v in value]
+    return value
 
 
 def find_stream(f, needle, buffersize=1024 * 1024):
@@ -499,10 +540,13 @@ def inspect_grib_indices(messages, magician):
     return global_attrs, coords, varinfo
 
 
-def build_refs(messages, global_attrs, coords, varinfo, magician):
+def build_refs(messages, global_attrs, coords, varinfo, magician, zarr_format=2):
     coords_inv = {
         k: {v: i for i, v in enumerate(vs.values)} for k, vs in coords.items()
     }
+
+    if zarr_format not in (2, 3):
+        raise ValueError("zarr_format must be 2 or 3")
 
     refs = {}
     for msg in messages:
@@ -521,64 +565,155 @@ def build_refs(messages, global_attrs, coords, varinfo, magician):
             msg["_length"],
         ]
 
-    for varkey, info in varinfo.items():
-        refs[info["name"] + "/.zattrs"] = json.dumps(
-            {
-                **info["attrs"],
-                "_ARRAY_DIMENSIONS": list(info["dims"]) + list(info["data_dims"]),
-            }
-        )
+    for info in varinfo.values():
         shape = [len(coords[dim]) for dim in info["dims"]] + list(info["data_shape"])
         chunks = [1 for _ in info["shape"]] + list(info["data_shape"])
-        refs[info["name"] + "/.zarray"] = json.dumps(
-            {
-                "shape": shape,
-                "chunks": chunks,
-                "compressor": {"id": "gribscan.rawgrib"},
-                "dtype": info["dtype"],
-                "fill_value": info["attrs"].get("missingValue", 9999),
-                "filters": None,
-                "order": "C",
-                "zarr_format": 2,
-            }
-        )
+        attrs = _json_normalize({
+            **info["attrs"],
+            "_ARRAY_DIMENSIONS": list(info["dims"]) + list(info["data_dims"]),
+        })
+        if zarr_format == 2:
+            refs[info["name"] + "/.zattrs"] = json.dumps(attrs)
+            refs[info["name"] + "/.zarray"] = json.dumps(
+                {
+                    "shape": shape,
+                    "chunks": chunks,
+                    "compressor": {"id": "gribscan.rawgrib"},
+                    "dtype": info["dtype"],
+                    "fill_value": _json_normalize(
+                        info["attrs"].get("missingValue", 9999)
+                    ),
+                    "filters": None,
+                    "order": "C",
+                    "zarr_format": 2,
+                }
+            )
+        else:
+            fill_value = _zarr_v3_fill_value(info["attrs"].get("missingValue", 9999))
+            refs[info["name"] + "/zarr.json"] = json.dumps(
+                {
+                    "zarr_format": 3,
+                    "node_type": "array",
+                    "shape": shape,
+                    "dimension_names": list(info["dims"]) + list(info["data_dims"]),
+                    "data_type": _zarr_v3_data_type(info["dtype"]),
+                    "chunk_grid": {
+                        "name": "regular",
+                        "configuration": {"chunk_shape": chunks},
+                    },
+                    "chunk_key_encoding": {
+                        "name": "v2",
+                        "configuration": {"separator": "."},
+                    },
+                    "codecs": [
+                        {
+                            "name": "bytes",
+                            "configuration": {
+                                "endian": (
+                                    "big"
+                                    if np.dtype(info["dtype"]).byteorder == ">"
+                                    else "little"
+                                )
+                            },
+                        },
+                        {"name": "gribscan.rawgrib"},
+                    ],
+                    "fill_value": fill_value,
+                    "attributes": attrs,
+                }
+            )
 
     for name, cs in coords.items():
         cs, array_meta, compressor = magician.coords_hook(name, cs)
 
-        if compressor is None:
-            compressor_id = None
-            data = bytes(cs.values)
-        else:
-            compressor_id = compressor.get_config()
-            data = bytes(compressor.encode(cs.values))
+        coord_values = np.asarray(cs.values)
+        coord_bytes = coord_values.tobytes(order="C")
 
-        refs[f"{name}/.zattrs"] = json.dumps({**cs.attrs, "_ARRAY_DIMENSIONS": cs.dims})
-        refs[f"{name}/.zarray"] = json.dumps(
-            {
-                **{
-                    "chunks": list(cs.shape),
-                    "compressor": compressor_id,
-                    "dtype": cs.dtype.str,
-                    "fill_value": None,
-                    "filters": None,
-                    "order": "C",
+        if zarr_format == 2:
+            if compressor is None:
+                compressor_id = None
+                data = coord_bytes
+            else:
+                compressor_id = compressor.get_config()
+                data = bytes(compressor.encode(cs.values))
+
+            refs[f"{name}/.zattrs"] = json.dumps(
+                _json_normalize({**cs.attrs, "_ARRAY_DIMENSIONS": cs.dims})
+            )
+            refs[f"{name}/.zarray"] = json.dumps(
+                {
+                    **{
+                        "chunks": list(cs.shape),
+                        "compressor": compressor_id,
+                        "dtype": cs.dtype.str,
+                        "fill_value": None,
+                        "filters": None,
+                        "order": "C",
+                        "shape": list(cs.shape),
+                        "zarr_format": 2,
+                    },
+                    **array_meta,
+                }
+            )
+            refs[f"{name}/0"] = "base64:" + base64.b64encode(data).decode("ascii")
+        else:
+            if compressor is not None:
+                logger.warning(
+                    "Ignoring coordinate compressor %s for zarr_format=3",
+                    type(compressor).__name__,
+                )
+            refs[f"{name}/zarr.json"] = json.dumps(
+                {
+                    "zarr_format": 3,
+                    "node_type": "array",
                     "shape": list(cs.shape),
-                    "zarr_format": 2,
-                },
-                **array_meta,
+                    "dimension_names": list(cs.dims),
+                    "data_type": _zarr_v3_data_type(cs.dtype),
+                    "chunk_grid": {
+                        "name": "regular",
+                        "configuration": {"chunk_shape": list(cs.shape)},
+                    },
+                    "chunk_key_encoding": {
+                        "name": "v2",
+                        "configuration": {"separator": "."},
+                    },
+                    "codecs": [
+                        {
+                            "name": "bytes",
+                            "configuration": {
+                                "endian": (
+                                    "big"
+                                    if np.dtype(cs.dtype).byteorder == ">"
+                                    else "little"
+                                )
+                            },
+                        }
+                    ],
+                    "fill_value": None,
+                    "attributes": _json_normalize(
+                        {**cs.attrs, "_ARRAY_DIMENSIONS": cs.dims, **array_meta}
+                    ),
+                }
+            )
+            refs[f"{name}/0"] = "base64:" + base64.b64encode(coord_bytes).decode("ascii")
+
+    if zarr_format == 2:
+        refs[".zgroup"] = json.dumps({"zarr_format": 2})
+        refs[".zattrs"] = json.dumps(_json_normalize(magician.globals_hook(global_attrs)))
+    else:
+        refs["zarr.json"] = json.dumps(
+            {
+                "zarr_format": 3,
+                "node_type": "group",
+                "attributes": _json_normalize(magician.globals_hook(global_attrs)),
             }
         )
-        refs[f"{name}/0"] = "base64:" + base64.b64encode(data).decode("ascii")
-
-    refs[".zgroup"] = json.dumps({"zarr_format": 2})
-    refs[".zattrs"] = json.dumps(magician.globals_hook(global_attrs))
 
     return refs
 
 
 def is_zarr_key(key):
-    return key.endswith((".zarray", ".zgroup", ".zattrs"))
+    return key.endswith((".zarray", ".zgroup", ".zattrs", "zarr.json"))
 
 
 def consolidate_metadata(refs):
@@ -642,7 +777,7 @@ def compress_extra_attributes(messages):
         mlast = m
 
 
-def grib_magic(filenames, magician=None, global_prefix=None):
+def grib_magic(filenames, magician=None, global_prefix=None, zarr_format=2):
     if magician is None:
         magician = Magician()
 
@@ -661,8 +796,16 @@ def grib_magic(filenames, magician=None, global_prefix=None):
     refs_by_dataset = {}
     for dataset, messages in messages_by_dataset.items():
         global_attrs, coords, varinfo = inspect_grib_indices(messages, magician)
-        refs = build_refs(messages, global_attrs, coords, varinfo, magician)
-        refs[".zmetadata"] = consolidate_metadata(refs)
+        refs = build_refs(
+            messages,
+            global_attrs,
+            coords,
+            varinfo,
+            magician,
+            zarr_format=zarr_format,
+        )
+        if zarr_format == 2:
+            refs[".zmetadata"] = consolidate_metadata(refs)
         if global_prefix is None:
             refs_by_dataset[dataset] = refs
         else:

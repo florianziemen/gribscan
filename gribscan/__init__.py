@@ -1,4 +1,5 @@
-from gribscan.gribscan import *
+from gribscan.gribscan import *  # noqa: F403
+from . import rawgribcodec  # noqa: F401
 
 
 try:
@@ -7,4 +8,4 @@ try:
 except ImportError:
     # fallback if it's not there (e.g. package not properly installed)
     __version__ = "unknown"
-    __version__tuple__ = ()
+    __version_tuple__ = ()

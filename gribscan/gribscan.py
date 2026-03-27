@@ -20,18 +20,10 @@ logger = logging.getLogger("gribscan")
 
 
 def _zarr_v3_data_type(dtype):
+    """Return the canonical Zarr v3 dtype string or dict for a given dtype."""
+    import zarr
     dt = np.dtype(dtype)
-    if dt.kind == "f" and dt.itemsize == 4:
-        return "float32"
-    if dt.kind == "f" and dt.itemsize == 8:
-        return "float64"
-    if dt.kind == "i":
-        return f"int{dt.itemsize * 8}"
-    if dt.kind == "u":
-        return f"uint{dt.itemsize * 8}"
-    if dt.kind == "b":
-        return "bool"
-    raise ValueError(f"unsupported dtype for zarr v3 metadata: {dt}")
+    return zarr.meta.encode_dtype(dt)
 
 
 def _zarr_v3_fill_value(value):

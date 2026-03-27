@@ -1,5 +1,5 @@
 from gribscan.gribscan import *  # noqa: F403
-from . import rawgribcodec  # noqa: F401
+from . import rawgribcodec  # noqa: F401  # for Zarr 3 plugin registration
 
 
 try:
